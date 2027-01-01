@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>城市治理 Copilot</title>
   <link rel="stylesheet" href="https://cdn.bootcdn.net/ajax/libs/leaflet/1.9.4/leaflet.css" />
-  <link rel="stylesheet" href="/style.css?v=17" />
+  <link rel="stylesheet" href="/style.css?v=19" />
 </head>
 <body>
   <header class="topbar">
@@ -179,6 +179,37 @@
     </div>
   </section>
 
+  <!-- ============ 视图：知识库 · 自进化 ============ -->
+  <section class="view" id="view-wiki" hidden>
+    <div class="view-bar"><button class="back-btn" data-back>← 返回大厅</button><span class="view-title">知识库 · 自进化</span></div>
+    <div class="search-wrap">
+      <div class="wiki-tabs">
+        <button class="wt-btn active" data-wtab="wiki">经验知识库</button>
+        <button class="wt-btn" data-wtab="rsi">自我反思（RSI）</button>
+      </div>
+
+      <div id="wikiPane">
+        <form class="inputbar" id="wikiForm">
+          <input id="wikiInput" placeholder="检索治理经验，如：路灯不亮 / 施工噪音…" autocomplete="off" />
+          <button type="submit">检索</button>
+        </form>
+        <div id="wikiStats" class="wiki-stats"></div>
+        <div id="wikiList" class="search-results"><div class="dash-empty">加载知识库…</div></div>
+        <div id="wikiDetail" class="wiki-detail" hidden></div>
+      </div>
+
+      <div id="rsiPane" hidden>
+        <div class="rsi-bar">
+          <button id="rsiBtn" class="primary-btn">运行一次反思（只报告，不改配置）</button>
+          <span id="rsiHint" class="rsi-hint">默认 dry-run：只产出报告与知识沉淀</span>
+        </div>
+        <div id="rsiChain" class="wiki-stats"></div>
+        <div id="rsiResult" class="search-results"><div class="dash-empty">点击「运行一次反思」查看系统自评</div></div>
+        <div id="rsiHistory" class="search-results"></div>
+      </div>
+    </div>
+  </section>
+
   <!-- ============ 建设中弹窗 ============ -->
   <div class="modal" id="todoModal">
     <div class="modal-box small">
@@ -210,7 +241,7 @@
   </div>
 
   <script src="https://cdn.bootcdn.net/ajax/libs/leaflet/1.9.4/leaflet.js"></script>
-  <script src="/app.js?v=17"></script>
+  <script src="/app.js?v=19"></script>
 </body>
 </html>
 

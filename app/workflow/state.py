@@ -24,6 +24,7 @@ class GovernanceState(TypedDict, total=False):
     # ===== 检索结果 =====
     retrieved_documents: list[Document]
     policy_documents: list[Document]    # 政策法规检索结果（Evidence-based 引用真实条款）
+    wiki_context: list[dict[str, Any]]  # LLM Wiki 命中经验（{slug,title,score,snippet}）
 
     # ===== 计划 =====
     plan: Optional[Plan]
@@ -42,7 +43,11 @@ class GovernanceState(TypedDict, total=False):
     # ===== 工作流控制 =====
     current_step: str
     next_action: Optional[str]
-    steps_used: int                     # 已消耗步数（预算）
+    steps_used: int                     # 已消耗步数（旧口径，仅 executor 计数）
+    action_counts: dict[str, int]       # 各动作已执行次数（护栏：单次运行调用上限）
+
+    # ===== 成本账本（新口径，见 docs/BUDGET_SPEC_V0.md）=====
+    cost: dict[str, Any]                # CostLedger.to_dict()：llm_calls / tool_calls / http / tokens
 
     # ===== 轨迹（结构化事件流）=====
     trace: list[dict[str, Any]]

@@ -17,7 +17,7 @@ from loguru import logger
 from pydantic import BaseModel, Field, field_validator
 
 from app.domain.decision import GovernanceDecision
-from app.llm.client import get_llm
+from app.llm.client import get_llm, prepare_prompt
 from app.rag.corpus import get_corpus
 from app.rag.policy_corpus import format_policy_evidence
 
@@ -57,10 +57,20 @@ class _DecisionWithCoT(GovernanceDecision):
 
 
 def _ensure_docs(state: dict) -> dict:
-    """兜底：若计划漏掉 retrieve 步骤，决策前补一次检索（BM25，毫秒级）。"""
+    """兜底：若计划漏掉 retrieve 步骤，决策前补一次检索（BM25，毫秒级）。
+
+    这是一次**真实的检索**，必须记账：否则「计划漏检 + 靠兜底补齐」的方法
+    在调用预算上会显得免费。
+    """
     docs = state.get("retrieved_documents") or []
     if docs:
         return state
+    from app.harness.cost import current_ledger
+
+    led = current_ledger()
+    if led is not None:
+        led.record_tool("retrieve", 1)
+        led.record_bulk("retrieve_fallback", 1)
     corpus = get_corpus()
     docs = corpus["retriever"].search(state["complaint"].content, top_k=5)
     new_state = dict(state)
@@ -73,8 +83,13 @@ def _ensure_policy_docs(state: dict) -> dict:
     policy_docs = state.get("policy_documents") or []
     if policy_docs:
         return state
+    from app.harness.cost import current_ledger
     from app.rag.policy_corpus import search_policies
 
+    led = current_ledger()
+    if led is not None:
+        led.record_tool("retrieve_policy", 1)
+        led.record_bulk("retrieve_policy_fallback", 1)
     new_state = dict(state)
     new_state["policy_documents"] = search_policies(state["complaint"].content, top_k=6)
     return new_state
@@ -109,12 +124,23 @@ def _decision_prompt(state: dict) -> str:
     policy_evidence, valid_policy_refs = _policy_prompt_block(policy_docs)
     mem_txt = "\n".join(f"- {m}" for m in memory) or "（无历史对话）"
 
+    # 记忆升级：LLM Wiki 里沉淀的同类办理经验（只作参考，不替代案例/法规证据）
+    wiki_hits = state.get("wiki_context") or []
+    wiki_lines = []
+    for i, h in enumerate(wiki_hits[:3], 1):
+        snippet = (h.get("snippet") or "").replace("\n", "；").strip()[:200]
+        wiki_lines.append(f"- [经验{i}] {h.get('title', '')}：{snippet}")
+    wiki_txt = "\n".join(wiki_lines) or "（无同类经验）"
+
     return f"""你是城市治理决策专家。请基于【历史案例】给出治理决策，**严格引用证据，禁止编造**。
 
 【群众诉求】{complaint.content}
 
 【历史对话上下文】（用户之前反映过的事项，若本条是追问，回复需衔接前文）
 {mem_txt}
+
+【历史办理经验库】（本系统过去成功办理的同类诉求沉淀，**仅供参考，不是法规依据**）
+{wiki_txt}
 
 【本地分类】{perception.get('category', '未知')}
 
@@ -283,11 +309,13 @@ def make_decision(state: dict, temperature: float = 0.2) -> _DecisionWithCoT:
     cfg = state.get("llm_config")
     try:
         decision_llm = get_llm(temperature, cfg).with_structured_output(_DecisionWithCoT, method="json_mode")
-        decision = decision_llm.invoke(_decision_prompt(state))
+        decision = decision_llm.invoke(prepare_prompt(_decision_prompt(state), cfg))
     except Exception as e:  # noqa: BLE001
         logger.warning(f"decision parse failed: {e}; retry at low temp...")
         try:
-            decision = get_llm(0.1, cfg).with_structured_output(_DecisionWithCoT, method="json_mode").invoke(_decision_prompt(state))
+            decision = get_llm(0.1, cfg).with_structured_output(_DecisionWithCoT, method="json_mode").invoke(
+                prepare_prompt(_decision_prompt(state), cfg)
+            )
         except Exception as e2:  # noqa: BLE001
             logger.error(f"decision retry failed, fallback: {e2}")
             decision = _fallback_decision(state)

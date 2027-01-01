@@ -59,6 +59,30 @@ def _make_state(text: str, user_id: str, memory_store: MemoryStore, llm_config: 
     return complaint, state
 
 
+def _learn_from_run(result: dict) -> Optional[dict]:
+    """运行结束后把成功经验蒸馏进 LLM Wiki（记忆升级）。
+
+    可用 `WIKI_AUTO_LEARN=0` 关闭；失败只记日志，绝不影响主流程。
+    """
+    import os as _os
+
+    if _os.getenv("WIKI_AUTO_LEARN", "1") == "0":
+        return None
+    try:
+        from app.knowledge.distill import distill_from_state
+        from app.knowledge.wiki_store import WikiStore
+
+        lesson = distill_from_state(result)
+        if not lesson:
+            return None
+        meta = WikiStore().upsert_lesson(lesson)
+        logger.info(f"wiki learned: {meta.get('slug')} (count={meta.get('count')})")
+        return {"slug": meta.get("slug"), "title": meta.get("title"), "count": meta.get("count")}
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"wiki learn skipped: {e}")
+        return None
+
+
 def _extract_result(result: dict, run_id: str, elapsed: float) -> dict[str, Any]:
     from app.agents.work_order import build_work_order
 
@@ -78,11 +102,14 @@ def _extract_result(result: dict, run_id: str, elapsed: float) -> dict[str, Any]
         "analysis": _dump(result.get("analysis")),
         "retrieved": [_dump(d) for d in (result.get("retrieved_documents") or [])][:5],
         "policy": [_dump(d) for d in (result.get("policy_documents") or [])][:6],
+        "wiki_context": result.get("wiki_context") or [],
+        "wiki_learned": result.get("wiki_learned"),
         "decision": _dump(result.get("decision")),
         "gate": _dump(gr),
         "geo": geo,
         "work_order": build_work_order(result),
         "trace": _dump(result.get("trace")),
+        "cost": result.get("cost") or {},
         "errors": result.get("errors") or [],
         "review": _dump(result.get("review")),
     }
@@ -98,6 +125,9 @@ def _write_trace(result: dict, run_id: str, text: str, memory_store: MemoryStore
     trace_store.log_run(run_id, complaint_id, json.dumps(_dump(result.get("plan")), ensure_ascii=False), complaint_text=text)
     gr = result.get("gate_result") or {}
     trace_store.update_run(run_id, "done", result.get("steps_used", 0), gr.get("consistency", 0.0), gr.get("route", ""))
+    # 成本账本落库（列由 _init 的轻量迁移补齐）
+    if result.get("cost"):
+        trace_store.set_cost(run_id, json.dumps(result["cost"], ensure_ascii=False))
     for ev in result.get("trace", []):
         trace_store.log_step(
             run_id,
@@ -258,25 +288,39 @@ def _sse(payload: dict) -> str:
 
 
 def run_pipeline(text: str, user_id: str = "demo_user", llm_config: dict | None = None) -> dict[str, Any]:
+    from app.harness.cost import reset_ledger, start_ledger
+
     memory_store = MemoryStore()
     complaint, state = _make_state(text, user_id, memory_store, llm_config)
     graph = build_graph()
+    led = start_ledger()
     t0 = time.time()
-    result = graph.invoke(dict(state))
-    elapsed = time.time() - t0
+    try:
+        result = graph.invoke(dict(state))
+    finally:
+        elapsed = time.time() - t0
+        reset_ledger()
+    # 账本挂在 contextvar 上而不是 state 里：节点随时可读，且不会被 LangGraph 的
+    # channel 合并覆盖。这里把它挂回结果，供落库与工作单使用。
+    result["cost"] = led.to_dict()
+    result["elapsed_ms"] = round(elapsed * 1000, 1)
     run_id = complaint.complaint_id
     _write_trace(result, run_id, text, memory_store, elapsed, user_id)
+    result["wiki_learned"] = _learn_from_run(result)
     memory_store.close()
     return _extract_result(result, run_id, elapsed)
 
 
 def stream_pipeline(text: str, user_id: str = "demo_user", llm_config: dict | None = None):
     """逐步生成 SSE 事件。每个 yield 是一段 SSE 帧。"""
+    from app.harness.cost import reset_ledger, start_ledger
+
     memory_store = MemoryStore()
     complaint, state = _make_state(text, user_id, memory_store, llm_config)
     graph = build_graph()
     full: dict[str, Any] = {}
     t0 = time.time()
+    led = start_ledger()
     try:
         prev_plan = None
         for chunk in graph.stream(dict(state), stream_mode="updates"):
@@ -300,7 +344,11 @@ def stream_pipeline(text: str, user_id: str = "demo_user", llm_config: dict | No
                     pass
         run_id = complaint.complaint_id
         elapsed = time.time() - t0
+        full["cost"] = led.to_dict()
+        full["elapsed_ms"] = round(elapsed * 1000, 1)
         _write_trace(full, run_id, text, memory_store, elapsed, user_id)
+        full["wiki_learned"] = _learn_from_run(full)
         yield _sse({"type": "result", "run_id": run_id, "elapsed": round(elapsed, 1), "result": _extract_result(full, run_id, elapsed)})
     finally:
+        reset_ledger()
         memory_store.close()

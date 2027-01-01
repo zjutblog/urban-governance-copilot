@@ -155,7 +155,13 @@ def build_work_order(state: dict) -> dict[str, Any]:
     missing = [k for k in required if not order.get(k)]
     # policy_basis 允许为空（无匹配政策时不强求）；reference_cases 允许为空
     completeness = round(1 - len(missing) / max(len(required), 1), 3)
-    order["_meta"] = {"completeness": completeness, "missing": missing, "required_total": len(required)}
+    order["_meta"] = {
+        "completeness": completeness,
+        "missing": missing,
+        "required_total": len(required),
+        # 成本账本（见 docs/BUDGET_SPEC_V0.md）：把「这次交付花了多少」和工单绑在一起
+        "cost": state.get("cost") or {},
+    }
     return order
 
 

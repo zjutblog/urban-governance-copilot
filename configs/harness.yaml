@@ -2,10 +2,22 @@
 # 这是整个系统的"安全围栏"，与业务逻辑解耦
 
 runtime:
-  max_steps: 8            # 单次诉求最多执行的计划步数
+  max_steps: 8            # 单次诉求最多执行的计划步数（无账本时的兜底口径）
   max_revisions: 2        # 计划最多重规划（replan）次数
   max_wall_time_sec: 300  # 单次运行墙钟上限（秒）
   max_retry_per_step: 2   # 单步失败最大重试次数
+
+# 三轴预算 —— 同预算比较的前提，见 docs/BUDGET_SPEC_V0.md
+# 这里的值是「上限」，保证产品不被误伤；实验档位用环境变量收紧，不改共享配置：
+#   MAX_TOOL_CALLS=6 MAX_LLM_CALLS=12 MAX_EXTERNAL_HTTP_CALLS=8
+# 为什么不是单一 max_steps：stats（本地毫秒级）与 mcp_call（专业模型数十秒）都只记 1 步；
+# 而真正最贵的 self-consistency 采样（k 次/轮 × 最多 3 轮）过去完全不记账。
+budget:
+  max_tool_calls: 12
+  max_llm_calls: 40
+  max_external_http_calls: 24
+  max_wall_time_sec: 300
+  max_revisions: 2
 
 # 动作安全等级：read 直接放行；write 必须过质量门控/人工
 action_safety:
@@ -14,6 +26,7 @@ action_safety:
   analyze: read
   retrieve: read
   retrieve_policy: read
+  wiki_query: read        # 只读：检索本地经验库（不写、不改配置）
   stats: read
   geo_query: read
   mcp_call: read          # MCP 工具（RDMA geotools/model_tools），当前仅只读分析类工具
@@ -24,13 +37,51 @@ action_safety:
 action_allowlist:
   planner: [plan]
   perception: [perceive]
-  analyst: [analyze, retrieve, stats, geo_query, mcp_call]
+  analyst: [analyze, retrieve, retrieve_policy, wiki_query, stats, geo_query, mcp_call]
   decision: [decide]
   replanner: [replan]
-  executor: [perceive, analyze, retrieve, retrieve_policy, stats, geo_query, mcp_call, decide]
+  executor: [perceive, analyze, retrieve, retrieve_policy, wiki_query, stats, geo_query, mcp_call, decide]
 
 # write 级动作是否需要人工确认（Human-in-the-loop）
 require_human_approval: true
+
+# 单次运行内每个动作的调用上限（防循环/刷预算；与三轴预算互补）
+action_limits:
+  perceive: 1
+  wiki_query: 2
+  retrieve: 3
+  retrieve_policy: 2
+  stats: 2
+  geo_query: 2
+  mcp_call: 2
+  decide: 1
+
+# MCP 工具白名单（executor 只能调这些 server/tool，参数不得越权）
+mcp_allowlist:
+  servers: [geotools, gis_data, model_tools]
+  tools:
+    - geotools/geocode
+    - geotools/map_info
+    - gis_data/query
+    - model_tools/run_model
+
+# 运行期安全开关：COPILOT_SAFE_MODE=1 时禁止一切 write 与自进化（演示/线上兜底）
+safety:
+  kill_switch_env: COPILOT_SAFE_MODE
+  audit_path: data/audit/blocked.jsonl
+  max_query_chars: 2000
+  max_tool_args_bytes: 8192
+
+# RSI 自进化护栏：harness 是唯一可变面；默认 dry-run，落盘需令牌 + 准入闸门
+self_improvement:
+  enabled: true
+  dry_run: true
+  apply_requires_token: true
+  min_samples: 20
+  max_delta: 0.05
+  non_regression_epsilon: 0.005
+  mutable_surface: [quality_gate]
+  immutable: [action_safety, action_allowlist, budget, require_human_approval, runtime, action_limits, mcp_allowlist, safety]
 
 # 质量门控（Self-Consistency）
 quality_gate:

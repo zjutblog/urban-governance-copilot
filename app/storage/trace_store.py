@@ -7,11 +7,13 @@ import sqlite3
 import time
 from typing import Any, Optional
 
-_DB_PATH = os.path.join(
+_DEFAULT_DB_PATH = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
     "data",
     "trace.db",
 )
+# 允许用环境变量搬迁/覆盖数据库位置（便于多环境、演示沙箱、测试隔离）
+_DB_PATH = os.getenv("COPILOT_TRACE_DB") or _DEFAULT_DB_PATH
 
 
 class TraceStore:
@@ -48,6 +50,10 @@ class TraceStore:
         for col_sql in (
             "ALTER TABLE runs ADD COLUMN complaint_text TEXT",
             "ALTER TABLE runs ADD COLUMN refreshed_at REAL",
+            # 成本账本（见 docs/BUDGET_SPEC_V0.md）：runs 存整次运行的账；
+            # steps 存该步的账，便于核查「哪一步最贵」
+            "ALTER TABLE runs ADD COLUMN cost_json TEXT",
+            "ALTER TABLE steps ADD COLUMN cost_json TEXT",
         ):
             try:
                 cur.execute(col_sql)
@@ -86,12 +92,28 @@ class TraceStore:
         output_json: str,
         latency_ms: float,
         error: str = "",
+        cost_json: str = "",
     ):
         self.conn.execute(
-            "INSERT INTO steps(run_id, node, action_type, input_json, output_json, latency_ms, error) VALUES(?,?,?,?,?,?,?)",
-            (run_id, node, action_type, input_json, output_json, latency_ms, error),
+            "INSERT INTO steps(run_id, node, action_type, input_json, output_json, latency_ms, error, cost_json) VALUES(?,?,?,?,?,?,?,?)",
+            (run_id, node, action_type, input_json, output_json, latency_ms, error, cost_json),
         )
         self.conn.commit()
+
+    def set_cost(self, run_id: str, cost_json: str):
+        """写入整次运行的成本账本（CostLedger.to_dict() 的 JSON）。"""
+        self.conn.execute("UPDATE runs SET cost_json=? WHERE run_id=?", (cost_json, run_id))
+        self.conn.commit()
+
+    def get_cost(self, run_id: str) -> Optional[dict]:
+        """读回账本，供验收与指标脚本使用。"""
+        row = self.conn.execute("SELECT cost_json FROM runs WHERE run_id=?", (run_id,)).fetchone()
+        if not row or not row["cost_json"]:
+            return None
+        try:
+            return json.loads(row["cost_json"])
+        except Exception:  # noqa: BLE001
+            return None
 
     def log_gate(
         self,

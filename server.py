@@ -9,18 +9,23 @@ from typing import Any, Optional
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from loguru import logger
 from pydantic import BaseModel
 
 from app.geo.geocoder import get_geocoder
+from app.harness.concurrency import DEFAULT_MAX_WORKERS, admission_from_env
 from app.rag.corpus import get_corpus
 from app.service import refresh_pipeline, run_pipeline, stream_pipeline
 from app.storage.trace_store import TraceStore
 
 _BASE = os.path.dirname(os.path.abspath(__file__))
 _WEB_DIR = os.path.join(_BASE, "web")
+
+#: 长任务并发准入：agent 运行 30–300 秒，无上限放行会把进程拖进线程风暴。
+#: 饱和时快速失败（503），而不是静默排队把延迟推到不可控。
+_RUNS = admission_from_env("COPILOT_MAX_CONCURRENT_RUNS", default=4)
 
 app = FastAPI(title="Urban Governance Copilot")
 
@@ -76,14 +81,38 @@ def _run_task(task_id: str, text: str, user_id: str, llm_config: Optional[dict] 
     except Exception as e:  # noqa: BLE001
         logger.exception("pipeline failed")
         tasks.set(task_id, "error", error=str(e))
+    finally:
+        _RUNS.leave()          # 释放并发准入槽位（成功/失败/异常都要放）
+
+
+@app.get("/health")
+def health():
+    """就绪与负载探针：部署侧据此判断能否接流量、是否该扩容。
+
+    不触发语料加载（探针本身必须廉价），只报缓存是否已热。
+    """
+    return {
+        "status": "ok",
+        "service": "urban-governance-copilot",
+        "version": os.getenv("APP_VERSION", "dev"),
+        "corpus_cached": get_corpus.cache_info().currsize > 0,
+        "workers": DEFAULT_MAX_WORKERS,
+        "runs": _RUNS.snapshot(),
+    }
 
 
 @app.post("/api/chat")
 def chat(req: ChatRequest):
-    task_id = tasks.create()
-    threading.Thread(
-        target=_run_task, args=(task_id, req.text, req.user_id, _llm_cfg(req.api_key)), daemon=True
-    ).start()
+    if not _RUNS.try_enter():
+        raise HTTPException(status_code=503, detail={"error": "agent_runs_saturated", **_RUNS.snapshot()})
+    try:
+        task_id = tasks.create()
+        threading.Thread(
+            target=_run_task, args=(task_id, req.text, req.user_id, _llm_cfg(req.api_key)), daemon=True
+        ).start()
+    except Exception:
+        _RUNS.leave()
+        raise
     return {"task_id": task_id}
 
 
@@ -91,6 +120,8 @@ def chat(req: ChatRequest):
 def chat_stream(req: ChatRequest):
     """SSE 流式：逐事件推送节点执行进度，最终推送 result。"""
     llm_config = _llm_cfg(req.api_key)
+    if not _RUNS.try_enter():
+        raise HTTPException(status_code=503, detail={"error": "agent_runs_saturated", **_RUNS.snapshot()})
 
     def gen():
         try:
@@ -99,6 +130,8 @@ def chat_stream(req: ChatRequest):
         except Exception as e:  # noqa: BLE001
             logger.exception("stream pipeline failed")
             yield f'data: {json.dumps({"type": "error", "message": str(e)}, ensure_ascii=False)}\n\n'
+        finally:
+            _RUNS.leave()      # 客户端断开也必须归还槽位
     return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
@@ -149,6 +182,62 @@ def policy_search(q: str = "", top_k: int = 6):
     return {"results": [{"doc_id": d.doc_id, "title": d.title, "content": d.content, "metadata": d.metadata} for d in docs]}
 
 
+# ---------------- LLM Wiki（自维护经验库） ----------------
+@app.get("/api/wiki")
+def wiki_list(q: str = "", k: int = 5, kind: str = ""):
+    """知识库浏览/检索：无 q 返回页面列表，有 q 返回 BM25 命中。"""
+    from app.knowledge.wiki_store import WikiStore
+
+    store = WikiStore()
+    if q.strip():
+        return {"stats": store.stats(), "results": store.search(q, k=max(1, min(k, 10)))}
+    return {"stats": store.stats(), "pages": store.pages(kind=kind or None)}
+
+
+@app.get("/api/wiki/page/{slug}")
+def wiki_page(slug: str):
+    """读取单个知识页（正文 + 元数据）。"""
+    from app.knowledge.wiki_store import WikiStore
+
+    page = WikiStore().load(slug)
+    if not page:
+        raise HTTPException(404, "wiki page not found")
+    return page
+
+
+# ---------------- RSI（有界自我改进） ----------------
+class ReflectRequest(BaseModel):
+    apply: bool = False
+    token: str = ""
+    window: int = 200
+
+
+@app.post("/api/rsi/reflect")
+def rsi_reflect(req: ReflectRequest):
+    """执行一次反思：默认 dry-run（只出报告）；apply 需过准入闸门。"""
+    from app.rsi.reflector import reflect
+
+    return reflect(apply=req.apply, window=req.window, token=req.token)
+
+
+@app.get("/api/rsi/history")
+def rsi_history(limit: int = 20):
+    """查看 RSI 变更历史 + 哈希链校验结果。"""
+    import json as _json
+
+    from app.rsi.reflector import _rsi_dir, verify_chain
+
+    path = os.path.join(_rsi_dir(), "changelog.jsonl")
+    records = []
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if line:
+                    records.append(_json.loads(line))
+    return {"chain": verify_chain(path), "records": records[-limit:][::-1]}
+
+
 @app.post("/api/quick")
 def quick(req: ChatRequest):
     """单条快速分析（无 LLM）：本地感知分类 + 检索归口投票 + 紧急度规则。"""
@@ -188,22 +277,42 @@ class BatchRequest(BaseModel):
 
 @app.post("/api/batch")
 def batch(req: BatchRequest):
-    """批量分析（无 LLM）：逐行 CSV 做归口+紧急度+满意度预测，返回结果表。"""
+    """批量分析（无 LLM）：逐行 CSV 做归口+紧急度+满意度预测，返回结果表。
+
+    行间独立，用**有界并发**扇出（`COPILOT_MAX_WORKERS`，默认 4）：
+    - 结果**按输入行序**返回（不是按完成先后），导出/对账才稳定；
+    - 单行异常隔离成 `None` 并回填下标，不让 1 行脏数据打挂整批；
+    - 语料先预热一次，避免 N 个线程同时触发首次加载。
+    """
     import csv
     import io
+
+    from app.harness.concurrency import bounded_map
 
     texts = []
     reader = csv.reader(io.StringIO(req.content))
     for row in reader:
         if row and row[0].strip():
             texts.append(row[0].strip())
-    results = []
-    for t in texts:
+
+    get_corpus()  # 预热：并发首次加载会重复建索引
+
+    def _one(t: str) -> dict:
         r = _quick_analyze(t)
         # 满意度预测（规则：含风险词或紧急度 high 降为"可能不满意"）
         r["satisfaction"] = "低" if r["urgency"] == "high" else "较高"
-        results.append({k: r[k] for k in ("text", "field", "responsible_department", "urgency", "satisfaction")})
-    return {"total": len(results), "results": results}
+        return {k: r[k] for k in ("text", "field", "responsible_department", "urgency", "satisfaction")}
+
+    res = bounded_map(_one, texts)
+    results = [r for r in res.values if r is not None]
+    return {
+        "total": len(results),
+        "results": results,
+        "n_input": len(texts),
+        "failed": len(res.failures),
+        "workers": res.workers,
+        "elapsed_ms": round(res.elapsed_ms, 1),
+    }
 
 
 @app.get("/api/report")
@@ -361,7 +470,7 @@ def chat_image(req: ImageRequest):
     except Exception as e:  # noqa: BLE001
         # 降级：无 LLM（检索归口 + 紧急度规则 + 地图 geocode）
         quick = _quick_analyze(content)
-        geo_doc = get_geocoder().geocode(content)
+        geo_doc = _resolve_map_location(content)
         return {
             "image_text": content,
             "llm_fallback": True,
@@ -378,6 +487,36 @@ def save_memory(req: MemoryRequest):
     store.add_memory("demo_user", "note", req.content.strip(), importance=0.7)
     store.close()
     return {"ok": True}
+
+
+# ---- 政府工单 PDF 导出 ----
+from pydantic import BaseModel as _BaseModel  # noqa: E402
+
+
+class WorkOrderPdfRequest(_BaseModel):
+    work_order: dict[str, Any]
+
+
+@app.post("/api/work_order/pdf")
+def work_order_pdf(req: WorkOrderPdfRequest):
+    """把处理工单渲染成《人民网留言办理工单》PDF（政府工单格式）并返回下载。"""
+    from urllib.parse import quote
+
+    from app.pdf.work_order_pdf import build_work_order_pdf
+
+    order = req.work_order or {}
+    try:
+        data = build_work_order_pdf(order)
+    except Exception as e:  # noqa: BLE001
+        logger.exception("work order pdf failed")
+        raise HTTPException(500, f"PDF 生成失败：{e}") from e
+    oid = str(order.get("order_id") or "work_order")
+    fname = f"办理工单_{oid}.pdf"
+    return Response(
+        content=data,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f"attachment; filename=\"work_order_{oid}.pdf\"; filename*=UTF-8''{quote(fname)}"},
+    )
 
 
 # ---- 通用 skills 封装：文本分析 / 表格数据分析（无 LLM，本地可跑）----
@@ -428,23 +567,35 @@ def analyze_excel(req: MemoryRequest):
     cols = []
     for c in df.columns:
         cols.append({"name": str(c), "missing": int(df[c].isna().sum()), "dtype": str(df[c].dtype)})
-    quality = round(1 - float(df.isna().mean().mean()), 3)
+    mean_missing = float(df.isna().mean().mean())
+    quality = round(1 - mean_missing if mean_missing == mean_missing else 1.0, 3)  # NaN 兜底
+
+    def _num(v: Any) -> Optional[float]:
+        """pandas 的 NaN/inf 不是合法 JSON，统一转 None。"""
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return None
+        if f != f or f in (float("inf"), float("-inf")):
+            return None
+        return round(f, 3)
+
     num_cols = df.select_dtypes(include="number").columns.tolist()
     num_stats = {}
     for c in num_cols[:20]:
         s = df[c]
-        num_stats[str(c)] = {"min": round(float(s.min()), 3), "max": round(float(s.max()), 3),
-                             "mean": round(float(s.mean()), 3), "std": round(float(s.std()), 3)}
+        num_stats[str(c)] = {"min": _num(s.min()), "max": _num(s.max()),
+                             "mean": _num(s.mean()), "std": _num(s.std())}
     # 异常值（数值列，3σ）
     outlier_ann = []
     for c in num_cols[:10]:
         s = df[c].dropna()
-        if s.empty or s.std() == 0:
+        if s.empty or s.std() == 0 or s.std() != s.std():
             continue
         lo, hi = s.mean() - 3 * s.std(), s.mean() + 3 * s.std()
         n_out = int(((s < lo) | (s > hi)).sum())
         if n_out:
-            outlier_ann.append({"col": str(c), "outliers": n_out, "range": [round(float(lo), 2), round(float(hi), 2)]})
+            outlier_ann.append({"col": str(c), "outliers": n_out, "range": [_num(lo), _num(hi)]})
     report_md = (
         "## 数据分析报告\n\n"
         f"- 行数 **{len(df)}**，列数 **{len(df.columns)}**\n"
@@ -466,8 +617,32 @@ def chat_status(task_id: str):
 
 @app.get("/api/geocode")
 def geocode(text: str):
-    r = get_geocoder().geocode(text)
+    r = _resolve_map_location(text)
     return {"query": text, "result": r}
+
+
+def _resolve_map_location(text: str):
+    """地图定位优先用高德 POI，未命中时退回离线行政区中心点。"""
+    from app.geo.poi_geocoder import extract_place_names, get_poi
+
+    admin = get_geocoder().geocode(text)
+    city = (admin or {}).get("city") or ""
+    poi = get_poi()
+    if poi.available:
+        for name in extract_place_names(text):
+            hit = poi.resolve(name, city=city or None)
+            if hit:
+                return {
+                    **hit,
+                    "province": (admin or {}).get("province", ""),
+                    "city": city,
+                    "level": "poi",
+                    "source": "amap",
+                    "coordinate_system": "GCJ-02",
+                }
+    if admin:
+        return {**admin, "source": "offline_admin_center", "coordinate_system": "unknown"}
+    return None
 
 
 @app.get("/api/history")

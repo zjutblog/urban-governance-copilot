@@ -18,7 +18,21 @@ from app.domain.document import Document
 from app.rag.hybrid_retriever import HybridRetriever
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-_POLICY_PATH = os.path.join(_ROOT, "data", "policy_corpus.jsonl")
+_LEGACY_PATH = os.path.join(_ROOT, "data", "policy_corpus.jsonl")
+# v1 = 由 scripts/build_policy_corpus.py 从 lawtext/laws 快照（原始来源 flk.npc.gov.cn）构建，
+# 57 条政策 / 5700+ 条款，自带 status / effective_date / jurisdiction / source_url。
+# 存在则优先使用；可用 POLICY_CORPUS_PATH 显式指定（实验必须固定语料版本）。
+_V1_PATH = os.path.join(_ROOT, "data", "policy_corpus_v1.jsonl")
+
+
+def _policy_path() -> str:
+    env = os.getenv("POLICY_CORPUS_PATH", "").strip()
+    if env:
+        return env
+    return _V1_PATH if os.path.exists(_V1_PATH) else _LEGACY_PATH
+
+
+_POLICY_PATH = _policy_path()
 
 
 def _load_policy_rows() -> list[dict]:
@@ -51,11 +65,21 @@ def _article_to_doc(policy: dict, article: dict) -> Document:
         "doc_no": policy.get("doc_no", ""),
         "authority": policy.get("authority", ""),
         "article_no": art_no,
-        "category": ", ".join(policy.get("category", []) or []),
-        "keywords": ", ".join(policy.get("keywords", []) or []),
+        "chapter": article.get("chapter", ""),
+        "category": ", ".join(policy.get("category", []) or []) if isinstance(policy.get("category"), list)
+                    else str(policy.get("category", "") or ""),
+        "keywords": ", ".join(policy.get("keywords", []) or []) if isinstance(policy.get("keywords"), list)
+                    else str(policy.get("keywords", "") or ""),
         "publish_date": policy.get("publish_date", ""),
         "effective_date": policy.get("effective_date", ""),
         "doc_type": "policy",
+        # ---- 证据闭环所需（见 docs/TASK_SPEC_V0.md 的 applicability_check）----
+        "status": policy.get("status", ""),           # 有效 / 已修改 / 已废止
+        "jurisdiction": policy.get("jurisdiction", "national"),
+        "source_url": policy.get("source_url", ""),   # flk.npc.gov.cn 原始页，可回溯
+        "source_snapshot": policy.get("source_snapshot", ""),
+        "topics": ", ".join(policy.get("topics", []) or []) if isinstance(policy.get("topics"), list)
+                  else str(policy.get("topics", "") or ""),
     }
     return Document(
         doc_id=f"{policy.get('policy_id', '')}-{art_no}",

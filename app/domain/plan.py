@@ -10,6 +10,8 @@ VALID_ACTIONS = {
     "perceive",   # 本地感知模型：分类 + 实体（省 token）
     "analyze",    # LLM 分析：总结/紧急度/关键词/部门预测
     "retrieve",   # 混合检索历史案例
+    "retrieve_policy",  # 政策法规检索（条款级 BM25）
+    "wiki_query",  # LLM Wiki 经验检索（历史经验/办理模式，只读）
     "stats",      # 数据统计（pandas 聚合）
     "geo_query",  # 空间分析（shapely buffer/距离/空间关系）
     "mcp_call",   # MCP 工具调用（RDMA_v2 的 geotools/gis_data/model_tools）

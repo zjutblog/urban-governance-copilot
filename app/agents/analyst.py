@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from app.domain.analysis import ComplaintAnalysis
-from app.llm.client import get_llm
+from app.llm.client import get_llm, prepare_prompt
 
 
 def analyze(state: dict) -> ComplaintAnalysis:
@@ -62,5 +62,5 @@ def analyze(state: dict) -> ComplaintAnalysis:
 """
 
     analysis_llm = get_llm(0.2, state.get("llm_config")).with_structured_output(ComplaintAnalysis, method="json_mode")
-    return analysis_llm.invoke(prompt)
+    return analysis_llm.invoke(prepare_prompt(prompt, state.get("llm_config")))
 

@@ -56,6 +56,18 @@ def _do_retrieve_policy(state: dict, step) -> dict:
     return {"policy_documents": docs}
 
 
+def _do_wiki_query(state: dict, step) -> dict:
+    """LLM Wiki 经验检索（只读）：把历史沉淀的办理经验注入分析与决策。"""
+    from app.knowledge.wiki_store import WikiStore
+
+    complaint = state.get("complaint")
+    query = step.args.get("query") or (complaint.content if complaint else "")
+    top_k = int(step.args.get("top_k", 3))
+    hits = WikiStore().search(query, k=top_k)
+    step.result = {"count": len(hits), "query": query, "hits": hits}
+    return {"wiki_context": hits}
+
+
 def _do_analyze(state: dict, step) -> dict:
     result = analyze(state)
     step.result = {"summary": result.summary, "category": result.category, "urgency": result.urgency}
@@ -87,26 +99,58 @@ def _do_geo_query(state: dict, step) -> dict:
     from collections import Counter
 
     from app.geo.geocoder import get_geocoder, haversine_km
+    from app.geo.poi_geocoder import extract_place_names, get_poi
 
     corpus = get_corpus()
     rows = corpus["rows"]
     complaint = state["complaint"]
     geo = get_geocoder()
 
-    # 1. 确定查询地点：逐个 geocode 分析出的地点实体，取第一个成功的；
-    #    否则退回留言属地/省市组合
+    # 1. 优先用分析实体调用高德 POI 精确定位；失败后退回离线行政区中心点。
+    # 高德结果使用 GCJ-02 坐标，source/precision 用于下游展示和精度判断。
     location_text = complaint.content
     analysis = state.get("analysis")
-    if analysis and getattr(analysis, "location_entities", None):
-        for loc in analysis.location_entities:
-            c = geo.geocode(loc)
-            if c:
-                location_text = loc
-                break
-    elif complaint.city or complaint.province:
-        location_text = f"{complaint.province or ''}{complaint.city or ''}"
+    location_entities = list(getattr(analysis, "location_entities", None) or []) if analysis else []
+    candidates = location_entities + extract_place_names(complaint.content or "")
+    candidates = list(dict.fromkeys(str(x).strip() for x in candidates if str(x).strip()))
+    city = complaint.city or ""
+    if not city and complaint.province:
+        city = complaint.province
 
-    query_loc = geo.geocode(location_text)
+    query_loc = None
+    poi = get_poi()
+    poi_attempts = 0
+    if poi.available:
+        # 多候选并行解析（网络 I/O），再按**候选原始优先级**取第一个命中：
+        # 语义等价于串行 for 循环，但把 N 次串行网络等待压成 1 次并发等待。
+        top = candidates[:5]
+        hits = poi.resolve_many(top, city=city or None)
+        poi_attempts = len(top)
+        for loc in top:
+            hit = hits.get(loc)
+            if hit:
+                location_text = loc
+                query_loc = {
+                    "province": complaint.province or "",
+                    "city": city,
+                    "district": hit.get("district", ""),
+                    "lng": hit["lng"],
+                    "lat": hit["lat"],
+                    "level": "poi",
+                    "source": "amap",
+                    "coordinate_system": "GCJ-02",
+                    "name": hit.get("name", ""),
+                    "address": hit.get("address", ""),
+                }
+                break
+
+    if not query_loc:
+        location_text = candidates[0] if candidates else location_text
+        if not candidates and (complaint.city or complaint.province):
+            location_text = f"{complaint.province or ''}{complaint.city or ''}{complaint.district or ''}"
+        query_loc = geo.geocode(location_text)
+        if query_loc:
+            query_loc = {**query_loc, "source": "offline_admin_center", "coordinate_system": "unknown"}
     # 兜底：解析失败时尝试从文本中提取 省/市/区/县 名再定位（如"鹤壁市"）
     if not query_loc:
         import re as _re
@@ -119,7 +163,15 @@ def _do_geo_query(state: dict, step) -> dict:
         return {}
 
     # 2. 批量 geocode 语料案例（带缓存）
+    #    ⚠️ 这是 demo 期的**全库物化**：对语料每一行做地理编码来算缓冲区，
+    #    不是控制器的一次证据获取。因此按「不计入预算的批量操作」留痕，
+    #    绝不写进 tool_calls / external_http_calls，否则调用数与延迟完全不可比。
     loc_col = [str(r.get("留言属地") or r.get("省份") or "") for r in rows]
+    from app.harness.cost import current_ledger
+
+    led = current_ledger()
+    if led is not None:
+        led.record_bulk("geocode_batch", len(loc_col))
     coords = geo.geocode_batch(loc_col)
 
     # 3. 缓冲区分析
@@ -158,6 +210,7 @@ def _do_decide(state: dict, step) -> dict:
 
 def _do_mcp_call(state: dict, step) -> dict:
     """调用 RDMA_v2 的 MCP 工具。args: {server?, tool, arguments?}"""
+    from app.harness.cost import current_ledger
     from app.tools.mcp_bridge import call_mcp_tool
 
     server = str(step.args.get("server", "geotools"))
@@ -166,6 +219,11 @@ def _do_mcp_call(state: dict, step) -> dict:
         step.status = "failed"
         step.result = {"error": "mcp_call 缺少 tool 参数"}
         return {"errors": (state.get("errors") or []) + ["mcp_call missing tool"]}
+
+    _led = current_ledger()
+    if _led is not None:
+        _led.record_http(1)  # 打到 RDMA MCP 服务的真实请求
+
     res = call_mcp_tool(server, tool, step.args.get("arguments") or {})
     payload = {"server": server, "tool": tool, **res}
     data = res.get("data") or ""
@@ -237,6 +295,7 @@ ACTION_HANDLERS = {
     "perceive": _do_perceive,
     "retrieve": _do_retrieve,
     "retrieve_policy": _do_retrieve_policy,
+    "wiki_query": _do_wiki_query,
     "analyze": _do_analyze,
     "stats": _do_stats,
     "geo_query": _do_geo_query,
@@ -250,6 +309,20 @@ def _trace(state: dict, node: str, action: str = "", latency_ms: float = 0.0, ex
     if extra:
         ev.update(extra)
     return (state.get("trace") or []) + [ev]
+
+
+def _record_tool(action: str) -> None:
+    """记一次工具调用。
+
+    记账点放在 execute_node（而不是各个 handler 内部），因为 handler 可能被
+    计划之外的路径复用（例如 decision 的兜底检索）。同时 decision 的兜底检索
+    会自行记一次，所以这里只记**经过执行器分发**的调用——两者语义不同，都要留痕。
+    """
+    from app.harness.cost import current_ledger
+
+    led = current_ledger()
+    if led is not None:
+        led.record_tool(action)
 
 
 # ============================================================
@@ -278,14 +351,47 @@ def execute_node(state: dict) -> dict:
     if step is None:
         return {"current_step": "gate", "trace": _trace(state, "executor", "noop")}
 
-    # 边界校验：动作白名单
+    # 边界校验：动作白名单 → 安全开关 → 参数 → 次数上限
     r = guard.check_action("executor", step.action_type)
     if not r.ok:
         logger.warning(r.reason)
         return {
             "errors": (state.get("errors") or []) + [r.reason],
             "current_step": "replan",
-            "trace": _trace(state, "executor", "blocked"),
+            "trace": _trace(state, "executor", "blocked", extra={"reason": r.reason}),
+        }
+
+    r = guard.check_safety_switch(step.action_type)
+    if not r.ok:
+        logger.warning(r.reason)
+        return {
+            "errors": (state.get("errors") or []) + [r.reason],
+            "current_step": "replan",
+            "trace": _trace(state, "executor", "blocked", extra={"reason": r.reason}),
+        }
+
+    r = guard.check_action_args("executor", step.action_type, step.args or {})
+    if not r.ok:
+        logger.warning(f"args rejected: {r.reason}")
+        step.status = "failed"
+        step.result = {"error": r.reason}
+        return {
+            "errors": (state.get("errors") or []) + [f"args rejected: {r.reason}"],
+            "current_step": "replan",
+            "trace": _trace(state, "executor", "blocked", extra={"reason": r.reason}),
+        }
+
+    limits_used = state.get("action_counts") or {}
+    r = guard.check_limit(step.action_type, limits_used)
+    if not r.ok:
+        logger.warning(r.reason)
+        step.status = "failed"
+        step.result = {"error": r.reason}
+        return {
+            "errors": (state.get("errors") or []) + [r.reason],
+            "action_counts": limits_used,
+            "current_step": "replan",
+            "trace": _trace(state, "executor", "blocked", extra={"reason": r.reason}),
         }
 
     handler = ACTION_HANDLERS.get(step.action_type)
@@ -299,6 +405,10 @@ def execute_node(state: dict) -> dict:
     updates = handler(state, step)
     latency = (time.time() - t0) * 1000
     step.status = step.status if step.status in ("failed",) else "done"
+    _record_tool(step.action_type)
+    counts = dict(state.get("action_counts") or {})
+    counts[step.action_type] = int(counts.get(step.action_type, 0)) + 1
+    updates["action_counts"] = counts
     updates["current_step"] = "replan"
     updates["steps_used"] = state.get("steps_used", 0) + 1
     updates["trace"] = _trace(state, "executor", step.action_type, latency)
@@ -436,6 +546,30 @@ def replan_node(state: dict) -> dict:
             "current_step_id": new_step.step_id,
             "current_step": "execute",
             "trace": _trace(state, "replanner", "inject_retrieve_policy"),
+        }
+
+    # ===== 动态插入 wiki 经验检索（记忆升级：决策前先查沉淀的办理经验）=====
+    has_wiki = any(s.action_type == "wiki_query" for s in plan.steps)
+    if not has_wiki and analysis is not None:
+        new_step = PlanStep(
+            step_id=0,
+            action_type="wiki_query",
+            objective="检索历史沉淀的治理经验（引用经验库，辅助分析与决策）",
+            args={"top_k": 3},
+        )
+        insert_at = len(plan.steps)
+        for i, s in enumerate(plan.steps):
+            if s.action_type == "decide" and s.status == "pending":
+                insert_at = i
+                break
+        plan.steps.insert(insert_at, new_step)
+        for idx, s in enumerate(plan.steps, start=1):
+            s.step_id = idx
+        logger.info("injected wiki_query step before decide")
+        return {
+            "current_step_id": new_step.step_id,
+            "current_step": "execute",
+            "trace": _trace(state, "replanner", "inject_wiki_query"),
         }
 
     if pending:

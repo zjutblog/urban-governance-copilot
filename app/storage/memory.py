@@ -6,11 +6,13 @@ import sqlite3
 import time
 from typing import Any
 
-_DB_PATH = os.path.join(
+_DEFAULT_DB_PATH = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
     "data",
     "memory.db",
 )
+# 允许用环境变量搬迁/覆盖数据库位置（便于多环境、演示沙箱、测试隔离）
+_DB_PATH = os.getenv("COPILOT_MEMORY_DB") or _DEFAULT_DB_PATH
 
 
 class MemoryStore:

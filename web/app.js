@@ -58,6 +58,7 @@ const FEATURES = [
   { icon: '📤', title: '批量分析', desc: 'CSV 批量归口报告', view: 'batch', color: '#db2777' },
   { icon: '📋', title: '民情月报', desc: '自动生成治理报告', view: 'report', color: '#059669' },
   { icon: '📄', title: '文档分析', desc: '文本 / 报告结构化解读', view: 'doc', color: '#0891b2' },
+  { icon: '🧠', title: '知识库 · 自进化', desc: '经验沉淀（Wiki）与自我反思（RSI）', view: 'wiki', color: '#8b5cf6' },
 ];
 
 function renderCards() {
@@ -94,6 +95,7 @@ function showView(viewId) {
   else if (viewId === 'view-risk') loadRisk();
   else if (viewId === 'view-review') loadReview();
   else if (viewId === 'view-chat') loadChatHistory();
+  else if (viewId === 'view-wiki') loadWiki();
 }
 function backHome() {
   document.querySelectorAll('.view').forEach(v => v.hidden = true);
@@ -342,7 +344,7 @@ function renderResult(res) {
       `<div class="wo-row"><span class="k">处置措施</span><span>${esc(wo.measures || '')}</span></div>` +
       `<div class="wo-row"><span class="k">政策依据</span><span>${esc(basis)}</span></div>` +
       `<div class="wo-row"><span class="k">参考案例</span><span>${cases}</span></div>` +
-      `<div class="wo-actions"><button class="wo-btn" data-act="copy">📋 复制工单</button><button class="wo-btn" data-act="dl">⬇ 下载 JSON</button><span class="wo-comp">字段完整率 ${comp}</span></div>`;
+      `<div class="wo-actions"><button class="wo-btn" data-act="copy">📋 复制工单</button><button class="wo-btn" data-act="pdf">🖨 导出 PDF</button><button class="wo-btn" data-act="dl">⬇ 下载 JSON</button><span class="wo-comp">字段完整率 ${comp}</span></div>`;
     wrap.appendChild(card('📋 处理工单', body));
   }
 
@@ -437,12 +439,23 @@ function renderResult(res) {
       policyHtml = '<div class="policy-container">' + items + '</div>';
     }
     
+    // 知识库经验（wiki）：仅作参考，不作为法规/案例证据
+    const wikiHits = res.wiki_context || [];
+    let wikiHtml = '';
+    if (wikiHits.length) {
+      wikiHtml = '<div class="wiki-ref">🧠 参考了 ' + wikiHits.length + ' 条历史办理经验：' +
+        wikiHits.slice(0, 3).map(h => '<span class="wiki-ref-item">' + esc(h.title || h.slug) + '</span>').join('') + '</div>';
+    } else if (res.wiki_learned) {
+      wikiHtml = '<div class="wiki-ref">🧠 本次已沉淀为经验：' + esc(res.wiki_learned.title || '') + '</div>';
+    }
+
     wrap.appendChild(card('处理建议', 
       kv('责任部门', d.responsible_department) + 
       kv('建议措施', d.recommended_action) + 
       kv('回复建议', d.generated_reply) + 
       (casesHtml ? kvRaw('参考依据', casesHtml) : '') + 
       (policyHtml ? kvRaw('政策依据', policyHtml) : '') + 
+      (wikiHtml ? kvRaw('经验参考', wikiHtml) : '') +
       (chain ? '<div class="chain-label">补充说明</div><div class="chain-container">' + chain + '</div>' : '')
     ));
   }
@@ -656,9 +669,9 @@ function renderFloodRiskOnMap(flood) {
 renderCards();
 document.querySelectorAll('[data-back]').forEach(b => b.addEventListener('click', backHome));
 
-// 处理工单：复制 / 下载（全局委托，读取最近一次工单）
+// 处理工单：复制 / 导出 PDF / 下载（全局委托，读取最近一次工单）
 document.addEventListener('click', (e) => {
-  const btn = e.target.closest('[data-act="copy"], [data-act="dl"]');
+  const btn = e.target.closest('[data-act="copy"], [data-act="pdf"], [data-act="dl"]');
   if (!btn) return;
   e.preventDefault();
   if (!lastWO) { alert('暂无工单可操作'); return; }
@@ -667,6 +680,8 @@ document.addEventListener('click', (e) => {
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(txt).then(() => alert('✅ 工单已复制到剪贴板'), () => alert('复制失败，请手动复制'));
     } else { prompt('复制下方工单内容：', txt); }
+  } else if (btn.dataset.act === 'pdf') {
+    exportWorkOrderPdf(lastWO, btn);
   } else if (btn.dataset.act === 'dl') {
     const blob = new Blob([JSON.stringify(lastWO, null, 2)], { type: 'application/json' });
     const a = document.createElement('a');
@@ -675,6 +690,32 @@ document.addEventListener('click', (e) => {
     a.click();
   }
 });
+async function exportWorkOrderPdf(wo, btn) {
+  const old = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = '生成中…'; }
+  try {
+    const r = await fetch('/api/work_order/pdf', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ work_order: wo })
+    });
+    if (!r.ok) {
+      let msg = 'PDF 生成失败 (' + r.status + ')';
+      try { const j = await r.json(); if (j && j.detail) msg = j.detail; } catch (_) {}
+      throw new Error(msg);
+    }
+    const blob = await r.blob();
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = '办理工单_' + (wo.order_id || 'work_order') + '.pdf';
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1500);
+  } catch (err) {
+    alert('导出 PDF 失败：' + (err && err.message ? err.message : err));
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = old || '🖨 导出 PDF'; }
+  }
+}
 function woToText(wo) {
   const L = [];
   L.push('# 处理工单 ' + (wo.order_id || ''));
@@ -1215,4 +1256,141 @@ function renderWelcome() {
     '<button class="chip">山西省太原市小店区南中环附近路灯长期不亮，影响夜间出行</button>' +
     '<button class="chip">我家暖气温度一直不达标，报修多次未解决</button></div>';
   chatbox.appendChild(w);
+}
+
+// ============================================================
+// 知识库 · 自进化（Wiki + RSI）
+// ============================================================
+let wikiLoaded = false;
+async function loadWiki() {
+  bindWikiUi();
+  if (wikiLoaded) return;
+  wikiLoaded = true;
+  await refreshWikiList();
+}
+function bindWikiUi() {
+  const form = document.getElementById('wikiForm');
+  if (form && !form.dataset.bound) {
+    form.dataset.bound = '1';
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const q = document.getElementById('wikiInput').value.trim();
+      await refreshWikiList(q);
+    });
+  }
+  document.querySelectorAll('[data-wtab]').forEach(b => {
+    if (b.dataset.bound) return;
+    b.dataset.bound = '1';
+    b.addEventListener('click', () => {
+      document.querySelectorAll('[data-wtab]').forEach(x => x.classList.toggle('active', x === b));
+      const tab = b.dataset.wtab;
+      document.getElementById('wikiPane').hidden = tab !== 'wiki';
+      document.getElementById('rsiPane').hidden = tab !== 'rsi';
+      if (tab === 'rsi') loadRsiHistory();
+    });
+  });
+  const btn = document.getElementById('rsiBtn');
+  if (btn && !btn.dataset.bound) {
+    btn.dataset.bound = '1';
+    btn.addEventListener('click', doReflect);
+  }
+}
+async function refreshWikiList(q = '') {
+  const list = document.getElementById('wikiList');
+  const statsEl = document.getElementById('wikiStats');
+  const detail = document.getElementById('wikiDetail');
+  detail.hidden = true;
+  list.innerHTML = '<div class="dash-empty">加载中…</div>';
+  try {
+    const r = await fetch('/api/wiki' + (q ? '?q=' + encodeURIComponent(q) : ''));
+    const d = await r.json();
+    const st = d.stats || {};
+    statsEl.innerHTML = `共 <b>${st.pages || 0}</b> 个知识页` +
+      (st.kinds && Object.keys(st.kinds).length ? '（' + Object.entries(st.kinds).map(([k, v]) => `${k} ${v}`).join(' / ') + '）' : '');
+    const items = q ? (d.results || []) : (d.pages || []);
+    if (!items.length) {
+      list.innerHTML = '<div class="dash-empty">' + (q ? '没有匹配的经验（先跑几条留言，系统会自动沉淀）' : '知识库还是空的：每次成功办理后会自动写入经验') + '</div>';
+      return;
+    }
+    list.innerHTML = '';
+    items.forEach(it => {
+      const div = el('div', 'wiki-item');
+      const score = it.score != null ? `<span class="wiki-score">相关度 ${it.score}</span>` : '';
+      const meta = it.count != null ? `<span class="wiki-meta">被引用 ${it.count} 次</span>` : '';
+      div.innerHTML = `<div class="wiki-title">${esc(it.title || it.slug)}</div>
+        <div class="wiki-sub">${esc((it.snippet || it.tags || '').toString().slice(0, 120))}</div>
+        <div class="wiki-foot">${score}${meta}</div>`;
+      div.addEventListener('click', () => showWikiPage(it.slug));
+      list.appendChild(div);
+    });
+  } catch (e) {
+    list.innerHTML = '<div class="dash-empty">加载失败：' + esc(e.message) + '</div>';
+  }
+}
+async function showWikiPage(slug) {
+  const detail = document.getElementById('wikiDetail');
+  try {
+    const r = await fetch('/api/wiki/page/' + encodeURIComponent(slug));
+    if (!r.ok) throw new Error('页面不存在');
+    const p = await r.json();
+    const meta = p.meta || {};
+    detail.hidden = false;
+    detail.innerHTML = `<div class="wiki-detail-head">
+        <b>${esc(meta.title || slug)}</b>
+        <span class="wiki-meta">${esc(meta.kind || '')} · 引用 ${esc(meta.count || 0)} 次 · 更新 ${esc(meta.updated_at || '')}</span>
+      </div>
+      <div class="md-lite">${renderMdLite(p.body || '')}</div>`;
+    detail.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  } catch (e) {
+    alert('读取失败：' + e.message);
+  }
+}
+async function doReflect() {
+  const btn = document.getElementById('rsiBtn');
+  const box = document.getElementById('rsiResult');
+  btn.disabled = true;
+  const old = btn.textContent;
+  btn.textContent = '反思中…';
+  box.innerHTML = '<div class="dash-empty">正在统计历史运行并生成反思…</div>';
+  try {
+    const r = await fetch('/api/rsi/reflect', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ apply: false })
+    });
+    const d = await r.json();
+    box.innerHTML = '<div class="md-lite">' + renderMdLite(d.report_md || '') + '</div>';
+    if ((d.applied || []).length) {
+      box.insertAdjacentHTML('beforeend', '<div class="dash-empty">已应用：' + d.applied.map(a => esc(a.key)).join('、') + '</div>');
+    }
+    loadRsiHistory();
+  } catch (e) {
+    box.innerHTML = '<div class="dash-empty">反思失败：' + esc(e.message) + '</div>';
+  } finally {
+    btn.disabled = false;
+    btn.textContent = old || '运行一次反思（只报告，不改配置）';
+  }
+}
+async function loadRsiHistory() {
+  const chainEl = document.getElementById('rsiChain');
+  const hist = document.getElementById('rsiHistory');
+  try {
+    const r = await fetch('/api/rsi/history');
+    const d = await r.json();
+    const c = d.chain || {};
+    chainEl.innerHTML = c.ok
+      ? `哈希链校验：<b class="ok">通过</b>（${c.records || 0} 条变更记录）`
+      : `<b class="bad">哈希链校验失败</b>：第 ${esc(c.broken_at)} 条记录被篡改/重排`;
+    const recs = d.records || [];
+    hist.innerHTML = recs.length
+      ? '<div class="wiki-stats">最近的自我改进记录</div>' + recs.map(x => {
+          const t = x.decision === 'admit' ? (x.change || {}) : {};
+          const label = x.decision === 'admit'
+            ? `采纳：${esc(t.key || '')} ${esc(t.current)} → ${esc(t.suggested)}`
+            : `${x.decision === 'reject' ? '拒绝' : '异常'}：${esc((x.reasons || [x.error || '']).slice(0, 2).join('；'))}`;
+          return `<div class="wiki-item"><div class="wiki-title">${label}</div><div class="wiki-foot"><span class="wiki-meta">${esc(x.ts || '')}</span></div></div>`;
+        }).join('')
+      : '';
+  } catch (e) {
+    chainEl.textContent = '历史加载失败';
+  }
 }
